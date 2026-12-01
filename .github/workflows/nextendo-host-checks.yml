@@ -122,9 +122,10 @@ jobs:
           DM_TEST_DAUTH_PORT=8444 engine/dm/host/tests/build/t_dauth_local
 
       - name: The iOS host still compiles for the iPhone SDK
-        run: |
-          cd engine
-          python3 dm/ios/tools/compile_check.py 2>&1 | tail -20
+        working-directory: engine
+        env:
+          DM_GAME: '0100152000022000'
+        run: python3 dm/ios/tools/compile_check.py
 
       - name: Keep the logs when something fails
         if: failure()
