@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 17:01:07 +0000
+Subject: [PATCH] net: say which address the C++ resolver returned
+
+"gai C++ <name> -> 0" cannot tell a usable answer from one that resolved to
+0.0.0.0 or to the wrong peer, which is exactly the open question when a
+title resolves a name and then opens no socket to it (Jamboree after the
+NAT probe: g2122d301). The line now names the first sockaddr the game will
+dial, read from SDK 17's layout after CopyFromPlatform.
+
+Upstream-Status: fork-only
+Reason: Name the peer a resolved name went to, so a title that stops before connecting can be read from its log
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_offline.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/dm/host/hle_offline.c b/dm/host/hle_offline.c
+index 3460a24..cdcfb12 100644
+--- a/dm/host/hle_offline.c
++++ b/dm/host/hle_offline.c
+@@ -95,7 +95,19 @@ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", "the Nextendo map
+ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "frees the chain GetAddrInfo built", void, h_sk_FreeAi2, void *ai) { dm_nd_freeai(ai); }
+ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "the Nextendo map, then the real resolver; EAI_FAIL offline", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
+     int rc = dm_nd_gai_cpp(h, s, hint, res);
+-    if (dm_nd_enabled()) LOG("gai C++ %.253s (service %.32s) -> %d", h ? h : "", s ? s : "", rc);
++    if (dm_nd_enabled()) {
++        // The address the game will dial belongs in the line: "-> 0" cannot tell a usable answer from one
++        // that resolved to 0.0.0.0 or to the wrong peer. dm_nd_gai_cpp has already converted the chain to
++        // SDK 17's layout, where the sockaddr sits at +0x18 (CopyFromPlatform: +0x20 C -> +0x18 C++).
++        char peer[32] = "-";
++        if (!rc && res && *res) {
++            const uint8_t *sa = *(const uint8_t *const *)((const uint8_t *)*res + 0x18);
++            if (sa && sa[1] == 2)   // sockaddr_in: len, family, port (network order), address
++                snprintf(peer, sizeof peer, "%u.%u.%u.%u:%u", sa[4], sa[5], sa[6], sa[7],
++                         (unsigned)((sa[2] << 8) | sa[3]));
++        }
++        LOG("gai C++ %.253s (service %.32s) -> %d %s", h ? h : "", s ? s : "", rc, peer);
++    }
+     return rc;
+ }
+ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "frees the chain GetAddrInfo built", void, h_sk_FreeAddrInfo, void *ai) { dm_nd_freeai(ai); }
