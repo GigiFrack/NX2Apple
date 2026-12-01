@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 19:18:43 +0000
+Subject: [PATCH] account: the console's name is the Nextendo account's
+
+The phone answered the fixed "Player" (DM_NICK), while an emulator on the
+same account shows the real one, so two players saw different players. The
+game token already carries it: nx2.<base64url pid.username.exp>.<sig>. A
+portable decoder in hle_nextendo.c reads it, DM_NICK still wins, and a
+token that is not that shape keeps "Player".
+
+Upstream-Status: fork-only
+Reason: Answer the account name the game token already carries, instead of the fixed Player
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_account.c          |  9 ++++++++-
+ dm/host/hle_nextendo.c         | 34 ++++++++++++++++++++++++++++++++++
+ dm/host/hle_nextendo.h         |  6 ++++++
+ dm/host/tests/t_nextendo_map.c | 15 +++++++++++++++
+ 4 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/dm/host/hle_account.c b/dm/host/hle_account.c
+index aba136d..f909854 100644
+--- a/dm/host/hle_account.c
++++ b/dm/host/hle_account.c
+@@ -55,7 +55,14 @@ HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Ui
+ HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "user nickname; taken from DM_NICK", Result, h_acc_GetNick, char *nick, const Uid *uid) { dm_nd_trace_result("account::11GetNickname", -1);
+     (void)uid;
+     const char *e = getenv("DM_NICK");
+-    memset(nick, 0, 33); strncpy(nick, e ? e : "Player", 32);
++    memset(nick, 0, 33);
++    // The Nextendo account's own name, so a player who signed in there is not "Player" here while an
++    // emulator on the same account shows the real one. DM_NICK still wins: it is what a player corrected.
++    if (!e && getenv("DM_NEXTENDO_NEX_TOKEN")) {
++        static char from_token[33];
++        if (dm_nd_token_username(getenv("DM_NEXTENDO_NEX_TOKEN"), from_token, sizeof from_token)) e = from_token;
++    }
++    strncpy(nick, e ? e : "Player", 32);
+     return RES_OK;
+ }
+ 
+diff --git a/dm/host/hle_nextendo.c b/dm/host/hle_nextendo.c
+index c8088ca..491c254 100644
+--- a/dm/host/hle_nextendo.c
++++ b/dm/host/hle_nextendo.c
+@@ -287,3 +287,37 @@ int dm_nd_rule_count(void) {
+     pthread_mutex_unlock(&g_nd_m);
+     return n;
+ }
++
++// The player name inside a game token: `nx2.<base64url "<pid>.<username>.<exp>">.<signature>`. It is the
++// only place a name travels with the credential, and the phone's account service otherwise answers the
++// fixed "Player" (hle_account.c), so an emulator and this host showed different players for one account.
++// The name is not a secret (it is the visible one); the token is, so nothing here is logged.
++static int nd_b64url_decode(const char *s, size_t n, char *out, size_t cap) {
++    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++    unsigned acc = 0; int bits = 0; size_t w = 0;
++    for (size_t i = 0; i < n; i++) {
++        const char *p = s[i] ? strchr(tab, s[i]) : NULL;
++        if (!p) return -1;                                  // not base64url: not our token
++        acc = (acc << 6) | (unsigned)(p - tab); bits += 6;
++        if (bits >= 8) { bits -= 8; if (w + 1 >= cap) return -1; out[w++] = (char)(acc >> bits); }
++    }
++    out[w] = 0;
++    return (int)w;
++}
++
++size_t dm_nd_token_username(const char *token, char *out, size_t cap) {
++    if (!out || cap < 2) return 0;
++    out[0] = 0;                       // a caller reading this after a failure finds no name, not the last one
++    if (!token || strncmp(token, "nx2.", 4) != 0) return 0;
++    const char *seg = token + 4, *dot = strchr(seg, '.');
++    if (!dot || dot == seg) return 0;
++    char buf[192];
++    if (nd_b64url_decode(seg, (size_t)(dot - seg), buf, sizeof buf) <= 0) return 0;
++    const char *a = strchr(buf, '.'), *b = a ? strchr(a + 1, '.') : NULL;   // pid . username . exp
++    if (!a || !b || b == a + 1) return 0;
++    size_t len = (size_t)(b - a - 1);
++    if (len >= cap) len = cap - 1;
++    for (size_t i = 0; i < len; i++) { unsigned char c = (unsigned char)a[1 + i]; if (c < 0x20 || c == 0x7f) return 0; }
++    memcpy(out, a + 1, len); out[len] = 0;
++    return len;
++}
+diff --git a/dm/host/hle_nextendo.h b/dm/host/hle_nextendo.h
+index 794ef4d..dc29d25 100644
+--- a/dm/host/hle_nextendo.h
++++ b/dm/host/hle_nextendo.h
+@@ -2,6 +2,7 @@
+ // online seams on. Off by default: with DM_NEXTENDO unset nothing here is consulted and every cut
+ // branch (hle_offline.c, hle_account.c) keeps behaving exactly as before.
+ #pragma once
++#include <stddef.h>   // size_t: the token parser writes into a caller buffer
+ #include <stdint.h>
+ 
+ //: DM_NEXTENDO=1 turns the online seams on. Read on every call: the launcher may set it late.
+@@ -14,6 +15,11 @@ void dm_nd_reload(void);
+ //: `addrs` holds up to `max` addresses in host byte order, same as in_addr.s_addr.
+ int dm_nd_lookup(const char *host, uint32_t *addrs, int max);
+ 
++//: The player name inside a Nextendo game token: `nx2.<base64url pid.username.exp>.<signature>`. Returns
++//: the length written (0 when the token is absent or not that shape). The name is not a secret; the token
++//: and its signature half are, so nothing here is logged.
++size_t dm_nd_token_username(const char *token, char *out, size_t cap);
++
+ //: DM_NEXTENDO_TRACE=1: print every online-facing answer, so a game that gives up says where.
+ int dm_nd_trace(void);
+ void dm_nd_trace_result(const char *what, long long value);
+diff --git a/dm/host/tests/t_nextendo_map.c b/dm/host/tests/t_nextendo_map.c
+index 15b11cc..d6e43b2 100644
+--- a/dm/host/tests/t_nextendo_map.c
++++ b/dm/host/tests/t_nextendo_map.c
+@@ -102,6 +102,21 @@ int main(void) {
+     expect(got[0] == 0x0A010203u, "the file's address");
+     unlink(path);
+ 
++    // The player name rides inside the game token: nx2.<base64url "pid.username.exp">.<signature>. The
++    // phone's account service answers DM_NICK or "Player", so this is where a Nextendo account's own name
++    // comes from (the same name an emulator shows for that account).
++    char who[33];
++    expect(dm_nd_token_username("nx2.MTgwMDA1Nzk1Ny50ZXN0dXNlci4xNzk2MjIxMTY1.c2lnbmF0dXJl", who, sizeof who) == 8,
++           "the name inside a game token");
++    expect(!strcmp(who, "testuser"), "the decoded name");
++    expect(dm_nd_token_username("nx2.MTgwMDA1Nzk1Ny50ZXN0dXNlci4xNzk2MjIxMTY1.sig", who, 4) == 3 && !strcmp(who, "tes"),
++           "a short buffer gets what fits");
++    expect(dm_nd_token_username(NULL, who, sizeof who) == 0 && who[0] == 0, "no token, no name");
++    expect(dm_nd_token_username("nx3.MTgwMDA1Nzk1Ny50ZXN0dXNlci4", who, sizeof who) == 0, "another prefix");
++    expect(dm_nd_token_username("nx2.notbase64!.sig", who, sizeof who) == 0, "not base64url");
++    expect(dm_nd_token_username("nx2.MTgwMDA1Nzk1Ny4xNzk2MjIxMTY1.sig", who, sizeof who) == 0, "no name segment");
++    expect(dm_nd_token_username("nx2..c2ln", who, sizeof who) == 0, "empty payload");
++
+     puts("ok");
+     return 0;
+ }
