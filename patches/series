@@ -151,3 +151,4 @@
 0154-crash-a-state-dump-armed-where-a-stream-goes-qui.patch
 0155-net-the-dump-hook-from-hle-net-is-weak-so-a-test.patch
 0156-net-return-signed-message-counts-and-publish-gue.patch
+0157-net-resolve-c-addrinfo-through-nextendo.patch

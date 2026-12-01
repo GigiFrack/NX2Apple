@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 15:23:43 +0000
+Subject: [PATCH] net: resolve C++ AddrInfo through Nextendo
+
+Replace the unconditional EAI_FAIL in the SDK overload used by Jamboree after TLS. Preserve the C layout and adapt the pointer order for nn::socket::AddrInfo, as verified in SDK 17 CopyFromPlatform.
+
+Upstream-Status: fork-only
+Reason: Enable the Nextendo resolver at the SDK C++ socket entry without changing its guest ABI
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_net.c              |  4 ----
+ dm/host/hle_nextendo.h         |  4 +++-
+ dm/host/hle_nextendo_gai.c     | 14 ++++++++++++++
+ dm/host/hle_offline.c          |  6 ++++++
+ dm/host/tests/t_nextendo_gai.c | 21 ++++++++++++++++++++-
+ 5 files changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index a602c0da..2050dc43 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -1416,10 +1416,6 @@ SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, con
+ HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
+ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
+ HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
+-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
+-    (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
+-}
+-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
+ HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
+ // The error the title reads back after a failed call. Both spellings are traced now, zero included: a title
+ // whose own errno ends up stale (0) reads "not EAGAIN" and treats a non-blocking read as a hard failure, and
+diff --git a/dm/host/hle_nextendo.h b/dm/host/hle_nextendo.h
+index 6bbd4bf0..794ef4d4 100644
+--- a/dm/host/hle_nextendo.h
++++ b/dm/host/hle_nextendo.h
+@@ -33,6 +33,8 @@ int dm_nd_rule_count(void);
+ //: Resolve a name the way nn::socket::GetAddrInfo must: the map first, then the real resolver.
+ //: Returns 0 and fills *res with a chain of Horizon `addrinfo` structures, or an EAI_* code.
+ int dm_nd_gai(const char *node, const char *service, const void *hints, void **res);
++//: Same resolver, returning nn::socket::AddrInfo instead of the C addrinfo layout.
++int dm_nd_gai_cpp(const char *node, const char *service, const void *hints, void **res);
+ 
+-//: Free what dm_nd_gai built (NULL is a no-op).
++//: Free either layout (NULL is a no-op).
+ void dm_nd_freeai(void *ai);
+diff --git a/dm/host/hle_nextendo_gai.c b/dm/host/hle_nextendo_gai.c
+index c88d9fba..cf1bf86b 100644
+--- a/dm/host/hle_nextendo_gai.c
++++ b/dm/host/hle_nextendo_gai.c
+@@ -117,10 +117,24 @@ int dm_nd_gai(const char *node, const char *service, const void *hints, void **r
+     return 0;
+ }
+ 
++int dm_nd_gai_cpp(const char *node, const char *service, const void *hints, void **res) {
++    int rc = dm_nd_gai(node, service, hints, res);
++    if (rc) return rc;
++    // SDK 17 CopyFromPlatform puts the sockaddr at +0x18 and the canonical name at +0x20.
++    // The C layout has the reverse order. Both use the same socktype and next offsets.
++    for (nd_addrinfo *ai = *res; ai; ai = ai->ai_next) {
++        char *canon = ai->ai_canonname;
++        ai->ai_canonname = ai->ai_addr;
++        ai->ai_addr = canon;
++    }
++    return 0;
++}
++
+ void dm_nd_freeai(void *ai) {
+     while (ai) {
+         nd_addrinfo *e = ai;
+         void *next = e->ai_next;
++        // Both pointer slots are separately owned in either layout.
+         free(e->ai_addr);
+         free(e->ai_canonname);
+         free(e);
+diff --git a/dm/host/hle_offline.c b/dm/host/hle_offline.c
+index 5daf5598..fbd486ef 100644
+--- a/dm/host/hle_offline.c
++++ b/dm/host/hle_offline.c
+@@ -93,6 +93,12 @@ HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "local UDP
+ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom2, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
+ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", "the Nextendo map, then the real resolver (DM_NEXTENDO=1); EAI_FAIL while the switch is off", int, h_sk_Gai2, const char *h, const char *s, const void *hint, void **res) { if (dm_nd_enabled()) LOG("gai %s (port %s)", h ? h : "", s ? s : ""); return dm_nd_gai(h, s, hint, res); }
+ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "frees the chain GetAddrInfo built", void, h_sk_FreeAi2, void *ai) { dm_nd_freeai(ai); }
++HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "the Nextendo map, then the real resolver; EAI_FAIL offline", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
++    int rc = dm_nd_gai_cpp(h, s, hint, res);
++    if (dm_nd_enabled()) LOG("gai C++ %.253s (service %.32s) -> %d", h ? h : "", s ? s : "", rc);
++    return rc;
++}
++HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "frees the chain GetAddrInfo built", void, h_sk_FreeAddrInfo, void *ai) { dm_nd_freeai(ai); }
+ HLE_FORCE("_ZN2nn6socket11GAIStrErrorENS0_7AiErrnoE", "resolver error text", const char *, h_sk_GaiStr, int e) { (void)e; return "network unavailable"; }
+ // SDK 11's overloads with plain sockaddr / int arguments (Big Brain Academy: Brain vs. Brain, through Pia)
+ HLE_FORCE("_ZN2nn6socket7ConnectEiPK8sockaddrj", "local UDP (offline BSD service)", int, h_sk_Connect2, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
+diff --git a/dm/host/tests/t_nextendo_gai.c b/dm/host/tests/t_nextendo_gai.c
+index 1d287a11..e3235b01 100644
+--- a/dm/host/tests/t_nextendo_gai.c
++++ b/dm/host/tests/t_nextendo_gai.c
+@@ -23,7 +23,7 @@ int main(void) {
+     setenv("DM_NEXTENDO_BUILTIN_HOSTS", "0", 1);   // these tests check the map alone, not the built-in redirects
+     unsetenv("DM_NEXTENDO_HOSTS_FILE");
+     setenv("DM_NEXTENDO", "1", 1);
+-    setenv("DM_NEXTENDO_HOSTS", "10.0.0.9 g2b309e01-lp1.srv.nintendo.net\n*.ndas.srv.nintendo.net\n", 1);
++    setenv("DM_NEXTENDO_HOSTS", "10.0.0.9 g2b309e01-lp1.srv.nintendo.net\n192.0.2.10 *.ndas.srv.nintendo.net\n", 1);
+     dm_nd_reload();
+ 
+     // 1. a mapped name: one address, the port the caller asked for, and the fields a game reads
+@@ -41,12 +41,28 @@ int main(void) {
+     dm_nd_freeai(res);
+     res = NULL;
+ 
++    // SDK 17 nn::socket::AddrInfo has the address and canonical-name pointers swapped.
++    if (dm_nd_gai_cpp("g2b309e01-lp1.srv.nintendo.net", "443", NULL, &res) || !res)
++        fail("a mapped name through the C++ resolver");
++    uint8_t *cpp_addr = NULL;
++    void *cpp_canon = NULL;
++    memcpy(&cpp_addr, (const uint8_t *)res + 0x18, sizeof cpp_addr);
++    memcpy(&cpp_canon, (const uint8_t *)res + 0x20, sizeof cpp_canon);
++    const uint8_t expected[] = {16, 2, 1, 187, 10, 0, 0, 9};
++    if (!cpp_addr || memcmp(cpp_addr, expected, sizeof expected) || cpp_canon)
++        fail("C++ address at +0x18 and canonical name at +0x20");
++    dm_nd_freeai(res);
++    res = NULL;
++
+     // 2. the wildcard, and the caller's own socktype
+     ai_view hints = {0};
+     hints.ai_socktype = 2;                       // SOCK_DGRAM
+     if (dm_nd_gai("aauth-lp1.ndas.srv.nintendo.net", "0", &hints, &res) != 0 || !res) fail("the wildcard");
+     ai = res;
+     if (ai->ai_socktype != 2 || ai->ai_protocol != 17) fail("a datagram hint comes back as datagram/IPPROTO_UDP");
++    const uint8_t wildcard_addr[] = {192, 0, 2, 10};
++    if (!ai->ai_addr || memcmp(ai->ai_addr + 4, wildcard_addr, sizeof wildcard_addr))
++        fail("wildcard returns the configured address, not public DNS");
+     dm_nd_freeai(res);
+     res = NULL;
+ 
+@@ -66,6 +82,9 @@ int main(void) {
+     res = (void *)0x1;
+     if (dm_nd_gai("g2b309e01-lp1.srv.nintendo.net", "443", NULL, &res) != 4) fail("EAI_FAIL with the switch off");
+     if (res) fail("nothing is handed back with the switch off");
++    res = (void *)0x1;
++    if (dm_nd_gai_cpp("g2b309e01-lp1.srv.nintendo.net", "443", NULL, &res) != 4 || res)
++        fail("C++ returns EAI_FAIL and clears the result with the switch off");
+ 
+     dm_nd_freeai(NULL);                         // a no-op, as FreeAddrInfo(NULL) must be
+ 
