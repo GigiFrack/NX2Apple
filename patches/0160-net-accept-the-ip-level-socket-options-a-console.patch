@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 18:42:14 +0000
+Subject: [PATCH] net: accept the IP-level socket options a console accepts
+
+Pia sets IP_TTL on the socket it probes NAT with; dm_sk_setopt only knew
+SOL_SOCKET (0xffff), so the call answered ENOPROTOOPT and Jamboree reached
+nn::diag abort (Result 0, main+0x50d948) a second after the join. TOS, TTL
+and the multicast trio are remembered per descriptor - set-then-get agrees,
+as nd_tcp_ent's opt[] already does - and applied to the host datagram
+socket when nd_udp_host opens one; getopt answers the value or the
+console's default. An option a console does not have still fails.
+
+Upstream-Status: fork-only
+Reason: Accept the IP-level socket options a console accepts, instead of refusing the probe setup Pia does on its NAT socket
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_net.c                | 42 ++++++++++++++++++++++++++++++++
+ dm/host/tests/t_net_udp_remote.c | 12 +++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index 4c55911..d722f89 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -959,6 +959,11 @@ static struct {
+     int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf;
+     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
+     int host_udp;   // the descriptor that puts a datagram on the wire; -1 until one is needed
++    // The IPPROTO_IP options the title has set (TOS, TTL, multicast IF/TTL/LOOP). A console accepts them,
++    // and Pia sets IP_TTL on its peer sockets before the NAT probe; answering ENOPROTOOPT there is a
++    // socket setup the title reads as broken. Remembered like nd_tcp_ent's opt[] so set-then-get agrees,
++    // and applied to the host socket whenever one is opened.
++    int ip_opt[5]; unsigned ip_set;
+ } g_efd[EFD_MAX];
+ static uint64_t g_sk_generation;
+ static uint16_t g_sk_ephemeral = 49152;
+@@ -1110,6 +1115,29 @@ int dm_sk_fcntl(int fd, int cmd, int value) {
+     else r = sk_error(SK_EINVAL);
+     pthread_mutex_unlock(&g_efd_m); return r;
+ }
++// IPPROTO_IP (level 0) options: a console accepts them, so refusing one is a socket setup the title reads
++// as broken - Pia sets IP_TTL on its peer sockets right before the NAT probe and aborted when it failed.
++// There is no wire to tune until a host socket exists, so the value is remembered (set-then-get agrees,
++// as with nd_tcp_ent's opt[]) and applied when nd_udp_host opens one.
++static int nd_ip_slot(int option) {
++    switch (option) {
++        case 3: return 0;    // IP_TOS
++        case 4: return 1;    // IP_TTL
++        case 9: return 2;    // IP_MULTICAST_IF
++        case 10: return 3;   // IP_MULTICAST_TTL
++        case 11: return 4;   // IP_MULTICAST_LOOP
++        default: return -1;
++    }
++}
++static int nd_ip_default(int slot) { return slot == 1 ? 64 : (slot == 3 || slot == 4) ? 1 : 0; }
++static void nd_ip_apply(int fd, int h) {   // with g_efd_m held
++    static const int ipopt[5] = {IP_TOS, IP_TTL, IP_MULTICAST_IF, IP_MULTICAST_TTL, IP_MULTICAST_LOOP};
++    for (int i = 0; i < 5; i++) if (g_efd[fd].ip_set & 1u << i) {
++        int v = g_efd[fd].ip_opt[i];
++        if (i == 4) v = !!v;   // IP_MULTICAST_LOOP is a one-byte flag on the wire
++        setsockopt(h, IPPROTO_IP, ipopt[i], &v, sizeof v);
++    }
++}
+ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size) {
+     int tcp = dm_nd_tcp_setopt(fd, level, option, value, size);
+     if (tcp != ND_NOT) return tcp;
+@@ -1129,6 +1157,14 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
+             if (v <= 0) r = sk_error(SK_EINVAL);
+             else { if (v > SK_QUEUE_MAX) v = SK_QUEUE_MAX; if (option == 0x1001) g_efd[fd].sndbuf = v; else g_efd[fd].rcvbuf = v; }
+         } else r = sk_error(42);   // ENOPROTOOPT
++    } else if (level == 0) {   // IPPROTO_IP: accepted like a console does, remembered, applied when a host socket opens
++        int slot = nd_ip_slot(option);
++        if (slot < 0 || size < sizeof(int)) r = sk_error(42);
++        else {
++            memcpy(&g_efd[fd].ip_opt[slot], value, sizeof(int));
++            g_efd[fd].ip_set |= 1u << slot;
++            if (g_efd[fd].host_udp >= 0) nd_ip_apply(fd, g_efd[fd].host_udp);
++        }
+     } else r = sk_error(42);
+     pthread_mutex_unlock(&g_efd_m); return r;
+ }
+@@ -1138,6 +1174,11 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+     if (!value || !size) return sk_error(SK_EINVAL);
+     dm_host_mutex_lock(&g_efd_m); int r = 0, v = 0;
+     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
++    else if (level == 0) {   // the IP-level options: what was set, or the console's default
++        int slot = nd_ip_slot(option);
++        if (slot < 0 || *size < sizeof v) r = sk_error(42);
++        else { v = (g_efd[fd].ip_set & 1u << slot) ? g_efd[fd].ip_opt[slot] : nd_ip_default(slot); memcpy(value, &v, sizeof v); *size = sizeof v; }
++    }
+     else if (level != 0xffff) r = sk_error(42);
+     else if ((option == 0x1006 || option == 0x1005) && *size >= 16) {
+         int64_t ns = option == 0x1006 ? g_efd[fd].recv_timeout : g_efd[fd].send_timeout;
+@@ -1173,6 +1214,7 @@ static int nd_udp_host(int fd) {   // with g_efd_m held
+         setsockopt(h, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+         if (bind(h, (struct sockaddr *)&a, sizeof a) < 0) { close(h); return -1; }
+     }
++    nd_ip_apply(fd, h);   // the IP-level options the title set before this socket existed
+     g_efd[fd].host_udp = h;
+     return h;
+ }
+diff --git a/dm/host/tests/t_net_udp_remote.c b/dm/host/tests/t_net_udp_remote.c
+index dfb11a8..9af5982 100644
+--- a/dm/host/tests/t_net_udp_remote.c
++++ b/dm/host/tests/t_net_udp_remote.c
+@@ -83,6 +83,18 @@ int main(void) {
+     char out[8] = {0};
+     if (dm_sk_recvfrom(fd, out, sizeof out, 0, NULL, NULL) != 4) fail("the answer from the wire");
+     if (memcmp(out, "ping", 4)) fail("the answer's bytes");
++
++    // The IP-level options a console accepts (Pia sets IP_TTL on its peer sockets): refused until this
++    // answered ENOPROTOOPT and the title aborted. Set before the host socket exists, read back, then
++    // checked again once a datagram has opened one.
++    int ttl = 32, got = 0; unsigned gl = sizeof got;
++    if (dm_sk_setopt(fd, 0, 4, &ttl, sizeof ttl) != 0) fail("IP_TTL set on a datagram socket");
++    if (dm_sk_getopt(fd, 0, 4, &got, &gl) != 0 || got != 32) fail("IP_TTL read back");
++    int tos = 0x10; if (dm_sk_setopt(fd, 0, 3, &tos, sizeof tos) != 0) fail("IP_TOS set");
++    int mc = 1; if (dm_sk_setopt(fd, 0, 11, &mc, sizeof mc) != 0) fail("IP_MULTICAST_LOOP set");
++    int unknown = 1; if (dm_sk_setopt(fd, 0, 0x7f, &unknown, sizeof unknown) != -1) fail("an option the console does not have");
++    gl = sizeof got; got = 0;
++    if (dm_sk_getopt(fd, 0, 10, &got, &gl) != 0 || got != 1) fail("the multicast default");
+     dm_sk_close(fd);
+     pthread_join(th, NULL);
+ 

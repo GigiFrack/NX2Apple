@@ -154,3 +154,4 @@
 0157-net-resolve-c-addrinfo-through-nextendo.patch
 0158-nifm-answer-the-console-s-ip-configuration-when.patch
 0159-net-say-which-address-the-c-resolver-returned.patch
+0160-net-accept-the-ip-level-socket-options-a-console.patch
