@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 21:31:25 +0000
+Subject: [PATCH] nextendo: one name per connection when services share an
+ address
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Nextendo answers t-adf89f68-….npln.srv.nintendo.net and gamesync.npln.nintendo.net
+on the same address: a Ryujinx capture shows six connections to the first and
+one to the second, interleaved on 51.178.29.194. The map kept one name per
+address, so the slot held whichever resolved last and the next handshake
+announced the wrong service - the SNI is the only thing the server routes on.
+The names are now queued per address and handed out one per connection, with
+the newest answering again once all of them are used. Each handshake logs the
+name it sent, so a wrong one is visible instead of inferred.
+
+Upstream-Status: fork-only
+Reason: Announce the name the game asked for on this connection, now that two services share one Nextendo address
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_nextendo.c         | 46 ++++++++++++++++++++++++++++------
+ dm/host/hle_nextendo.h         |  6 ++++-
+ dm/host/hle_ssl.c              |  9 +++++--
+ dm/host/tests/t_nextendo_map.c | 17 ++++++++++++-
+ 4 files changed, 66 insertions(+), 12 deletions(-)
+
+diff --git a/dm/host/hle_nextendo.c b/dm/host/hle_nextendo.c
+index 491c254..9bde6c2 100644
+--- a/dm/host/hle_nextendo.c
++++ b/dm/host/hle_nextendo.c
+@@ -220,17 +220,30 @@ static char g_nd_last[ND_NAME_MAX];
+ // and Nextendo's router reads the SNI to pick the service: the answer has to be the name that belongs
+ // to *that* address, not simply the last one asked for - two services can be open at once (NPLN and
+ // gs.nintendo.net), and the second handshake would otherwise carry the first one's name.
+-typedef struct { uint32_t addr; char name[ND_NAME_MAX]; } nd_addr_name;
+-static nd_addr_name g_nd_by_addr[16];
+-static int g_nd_by_addr_next;
++//
++// One slot per address is not enough once two names share one: Nextendo's NPLN front end answers for
++// `t-adf89f68-lp1.lp1.t.npln.srv.nintendo.net` and for `gamesync.npln.nintendo.net` at the same address
++// (measured in a Ryujinx capture: six connections to the first name, one to the second, both on 51.178.29.194).
++// The slot then holds whichever resolved last, so the next connection announces the wrong service. The
++// names are kept in the order they were asked and handed out one per connection, which is what the guest
++// did: it resolved a name, then connected.
++typedef struct { uint32_t addr; char name[ND_NAME_MAX]; int taken; } nd_addr_name;
++enum { ND_NAMES = 24 };
++static nd_addr_name g_nd_by_addr[ND_NAMES];
++static int g_nd_by_addr_next, g_nd_by_addr_used;   // a ring: g_nd_by_addr_next is the slot to reuse next
+ 
+ static void nd_remember_addr(uint32_t addr, const char *host) {
+     if (!addr || !host) return;
+-    for (int i = 0; i < 16; i++)
+-        if (g_nd_by_addr[i].addr == addr) { snprintf(g_nd_by_addr[i].name, ND_NAME_MAX, "%s", host); return; }
++    for (int i = 0; i < g_nd_by_addr_used; i++) {          // already known: a game asks again on every connection
++        nd_addr_name *e = &g_nd_by_addr[i];
++        if (e->addr != addr || strcasecmp(e->name, host)) continue;
++        e->taken = 0;                                      // ... and that means another connection is coming
++        return;
++    }
+     nd_addr_name *slot = &g_nd_by_addr[g_nd_by_addr_next];
+-    g_nd_by_addr_next = (g_nd_by_addr_next + 1) % 16;
+-    slot->addr = addr;
++    g_nd_by_addr_next = (g_nd_by_addr_next + 1) % ND_NAMES;
++    if (g_nd_by_addr_used < ND_NAMES) g_nd_by_addr_used++;
++    slot->addr = addr; slot->taken = 0;
+     snprintf(slot->name, ND_NAME_MAX, "%s", host);
+ }
+ 
+@@ -238,13 +251,30 @@ const char *dm_nd_last_host(void) {
+     return g_nd_last[0] ? g_nd_last : NULL;
+ }
+ 
++// The newest name known for an address (a peek: nothing is consumed). A game that asks whether it already
++// knows an address - and the tests - uses this; a connection uses the take below.
+ const char *dm_nd_host_for_addr(uint32_t addr) {
+     if (!addr) return NULL;
+-    for (int i = 0; i < 16; i++)
++    for (int i = 0; i < g_nd_by_addr_used; i++)
+         if (g_nd_by_addr[i].addr == addr && g_nd_by_addr[i].name[0]) return g_nd_by_addr[i].name;
+     return NULL;
+ }
+ 
++// The name for a connection that is about to be made: the oldest one still waiting for that address, so N
++// connections to one address get the N names in the order the guest asked for them. Once every name has
++// been handed out, the newest answers again - a reconnection to the same service keeps working.
++const char *dm_nd_take_host_for_addr(uint32_t addr) {
++    if (!addr) return NULL;
++    const char *newest = NULL;
++    for (int i = 0; i < g_nd_by_addr_used; i++) {
++        nd_addr_name *e = &g_nd_by_addr[i];
++        if (e->addr != addr || !e->name[0]) continue;
++        if (!e->taken) { e->taken = 1; return e->name; }
++        newest = e->name;
++    }
++    return newest;
++}
++
+ // The two account hosts are the BAAS application host before anything else happens: the reference
+ // client rewrites them before DNS, so the server sees the BAAS name and not the account one. A game
+ // that dials accounts.nintendo.com by address depends on the SNI saying so.
+diff --git a/dm/host/hle_nextendo.h b/dm/host/hle_nextendo.h
+index dc29d25..54389a4 100644
+--- a/dm/host/hle_nextendo.h
++++ b/dm/host/hle_nextendo.h
+@@ -27,9 +27,13 @@ void dm_nd_trace_result(const char *what, long long value);
+ //: The last hostname this map resolved, for the SNI of a connection the game opened by address.
+ const char *dm_nd_last_host(void);
+ 
+-//: The name an address was last resolved from (NULL when this map never named it).
++//: The newest name an address was resolved from (NULL when this map never named it).
+ const char *dm_nd_host_for_addr(uint32_t addr);
+ 
++//: The name a connection about to be made should announce: the oldest resolution still waiting for that
++//: address, so several names sharing one address are handed out in the order the game asked for them.
++const char *dm_nd_take_host_for_addr(uint32_t addr);
++
+ //: The name to put in the TLS SNI: the account hosts become the BAAS host, everything else as given.
+ const char *dm_nd_sni_for(const char *host);
+ 
+diff --git a/dm/host/hle_ssl.c b/dm/host/hle_ssl.c
+index 1606a9f..747fd19 100644
+--- a/dm/host/hle_ssl.c
++++ b/dm/host/hle_ssl.c
+@@ -231,13 +231,18 @@ static int dm_ssl_open(dm_ssl_conn *c) {
+             memcpy(&peer, sa + 4, 4);
+             peer = ntohl(peer);
+         }
+-        sni = dm_nd_host_for_addr(peer);
++        sni = dm_nd_take_host_for_addr(peer);   // one name per connection, in the order the guest asked
+         if (!sni) sni = dm_nd_last_host();
+     }
+     // The account hosts are the BAAS application host by the time the server sees them (the reference
+     // client rewrites them before DNS; here the address is the same and only the name has to follow).
+     if (sni) sni = dm_nd_sni_for(sni);
+-    if (sni && *sni) SSLSetPeerDomainName(c->st, sni, strlen(sni));
++    // Which name each connection announced: with several services behind one address the SNI is the only
++    // thing that tells them apart, so a wrong one has to be visible in the log, not inferred from a 404.
++    if (sni && *sni) {
++        if (dm_nd_trace()) fprintf(stderr, "[dm] nextendo: tls sni %s\n", sni);
++        SSLSetPeerDomainName(c->st, sni, strlen(sni));
++    }
+     // iOS has no "verify on/off" switch: verification is the default, and asking for none means
+     // breaking the handshake after the server's certificate so the host can carry on regardless.
+     // Nextendo signs the redirected Nintendo hostnames with its own roots, so a game asking for the
+diff --git a/dm/host/tests/t_nextendo_map.c b/dm/host/tests/t_nextendo_map.c
+index d6e43b2..188ddf0 100644
+--- a/dm/host/tests/t_nextendo_map.c
++++ b/dm/host/tests/t_nextendo_map.c
+@@ -92,7 +92,9 @@ int main(void) {
+     int fd = mkstemp(path);
+     expect(fd >= 0, "temp file");
+     FILE *fp = fdopen(fd, "w");
+-    fputs("10.1.2.3 aauth-lp1.ndas.srv.nintendo.net\n", fp);
++    fputs("10.1.2.3 aauth-lp1.ndas.srv.nintendo.net\n"
++          "10.2.2.2 first.npln.srv.nintendo.net\n"
++          "10.2.2.2 second.npln.nintendo.net\n", fp);
+     fclose(fp);
+     setenv("DM_NEXTENDO", "1", 1);
+     unsetenv("DM_NEXTENDO_HOSTS");
+@@ -102,6 +104,19 @@ int main(void) {
+     expect(got[0] == 0x0A010203u, "the file's address");
+     unlink(path);
+ 
++    // Two services behind one address: Nextendo answers both `t-adf89f68-…npln.srv.nintendo.net` and
++    // `gamesync.npln.nintendo.net` on one IP, so the SNI of a connection has to be the name the game asked
++    // for just before it - one slot per address would announce whichever resolved last.
++    expect(dm_nd_lookup("first.npln.srv.nintendo.net", got, 4) == 1 && got[0] == 0x0A020202u, "first name");
++    expect(dm_nd_lookup("second.npln.nintendo.net", got, 4) == 1, "second name, same address");
++    const char *a = dm_nd_take_host_for_addr(0x0A020202u), *b = dm_nd_take_host_for_addr(0x0A020202u);
++    expect(a && !strcmp(a, "first.npln.srv.nintendo.net"), "the first connection gets the first name");
++    expect(b && !strcmp(b, "second.npln.nintendo.net"), "the second connection gets the second name");
++    const char *c = dm_nd_take_host_for_addr(0x0A020202u);
++    expect(c && strcmp(c, "first.npln.srv.nintendo.net"), "every name handed out: the newest answers again");
++    expect(dm_nd_take_host_for_addr(0x0A999999u) == NULL, "an address this map never named");
++    expect(dm_nd_take_host_for_addr(0) == NULL, "no address, no name");
++
+     // The player name rides inside the game token: nx2.<base64url "pid.username.exp">.<signature>. The
+     // phone's account service answers DM_NICK or "Player", so this is where a Nextendo account's own name
+     // comes from (the same name an emulator shows for that account).
