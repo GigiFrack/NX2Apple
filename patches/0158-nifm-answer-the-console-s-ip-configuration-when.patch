@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 16:56:29 +0000
+Subject: [PATCH] nifm: answer the console's IP configuration when Nextendo is
+ on
+
+Jamboree asks nifm::GetCurrentIpConfigInfo right after the NAT probe and
+before it drops the NPLN socket; the handler was the offline stub, which
+zeroes the five outputs and answers RES_FAIL even with the switch on. Both
+reference clients answer success there (Ryujinx returns the interface,
+Citron pushes ResultSuccess even with no interface), so the host now
+answers the same address GetCurrentPrimaryIpAddress reports, /24, and the
+two DNS servers Citron reports.
+
+Also trace the datagram the guest actually read from the wire: a pcap can
+only prove arrival at the IP stack.
+
+Upstream-Status: fork-only
+Reason: Report the console IP configuration once Nextendo is on, instead of the offline refusal
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_net.c               | 21 +++++++++++++++++++++
+ dm/host/hle_net.h               |  4 ++++
+ dm/host/hle_offline.c           |  7 +++++--
+ dm/host/tests/t_nifm_nextendo.c | 25 +++++++++++++++++++++++++
+ 4 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index 2050dc4..4c55911 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -57,6 +57,20 @@ HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offlin
+     if (a) *a = 0;
+     return RES_FAIL;
+ }
++// The whole configuration the same address implies, for nifm::GetCurrentIpConfigInfo (SDK 17, five
++// InAddr outputs: address, subnet mask, gateway, DNS 1, DNS 2). Offline it zeros them and answers no,
++// as the cut service did. With DM_NEXTENDO=1 both reference clients answer *success* here - Ryujinx's
++// IGeneralService returns the interface's address/mask/gateway and a DNS setting, Citron pushes
++// ResultSuccess with 1.1.1.1 / 1.0.0.1 even when it has no interface - so a failure from a console
++// that just told the game the network is up is a combination no reference client produces. The
++// address is the one GetCurrentPrimaryIpAddress answers, so a title comparing the two agrees.
++int dm_nifm_ip_config(uint32_t *addr, uint32_t *mask, uint32_t *gateway, uint32_t *dns1, uint32_t *dns2) {
++    uint32_t *p[5] = {addr, mask, gateway, dns1, dns2};
++    if (!dm_nd_enabled()) { for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0; return 0; }
++    static const uint8_t cfg[5][4] = {{192, 168, 1, 2}, {255, 255, 255, 0}, {192, 168, 1, 1}, {1, 1, 1, 1}, {1, 0, 0, 1}};
++    for (int i = 0; i < 5; i++) if (p[i]) memcpy(p[i], cfg[i], 4);   // network order, so bytes as written
++    return 1;
++}
+ HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting; DM_NEXTENDO=1: a disabled proxy setting, which is an answer and not an error", Result, h_nifm_GetProxy, void *p) {
+     dm_nd_trace_result("nifm::22GetCurrentProxySetting", -1);
+     if (!dm_nd_enabled()) { dm_nd_trace_result("nifm::GetCurrentProxySetting(fail)", RES_FAIL); return RES_FAIL; }
+@@ -1180,6 +1194,13 @@ static long nd_udp_read(int fd, void *data, unsigned long n, int flags, void *a,
+     ssize_t r = recvfrom(h, data, n, (flags & SK_MSG_PEEK ? MSG_PEEK : 0) | MSG_DONTWAIT,
+                          (struct sockaddr *)&sa, &sl);
+     if (r < 0) return -2;
++    // A datagram that reached the wire is not a datagram the game read: this is the line that says the
++    // guest got it, with the peer it came from (a pcap can only prove arrival at the IP stack).
++    if (dm_nd_trace()) {
++        uint8_t *b = (uint8_t *)&sa.sin_addr.s_addr;
++        fprintf(stderr, "[dm] nextendo: udp fd %d <- %u.%u.%u.%u:%u %ld byte(s)\n",
++                fd, b[0], b[1], b[2], b[3], ntohs(sa.sin_port), (long)r);
++    }
+     nd_addr_write(a, al, ntohl(sa.sin_addr.s_addr), ntohs(sa.sin_port));
+     return (long)r;
+ }
+diff --git a/dm/host/hle_net.h b/dm/host/hle_net.h
+index 84c7282..0d4d474 100644
+--- a/dm/host/hle_net.h
++++ b/dm/host/hle_net.h
+@@ -18,5 +18,9 @@ int dm_sk_poll(void *fds, uint64_t count, int milliseconds);
+ int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, const int64_t *timeout);
+ int dm_sk_errno(void);
+ 
++//: nifm::GetCurrentIpConfigInfo's five answers (address, mask, gateway, DNS 1, DNS 2), network order.
++//: 1 when the console reports a connection, 0 after zeroing them (offline).
++int dm_nifm_ip_config(uint32_t *addr, uint32_t *mask, uint32_t *gateway, uint32_t *dns1, uint32_t *dns2);
++
+ //: The guest sockaddr of a Nextendo stream socket (the real one behind it): `peer` picks the far end.
+ int dm_nd_tcp_name(int fd, void *a, unsigned *n, int peer);
+diff --git a/dm/host/hle_offline.c b/dm/host/hle_offline.c
+index fbd486e..3460a24 100644
+--- a/dm/host/hle_offline.c
++++ b/dm/host/hle_offline.c
+@@ -164,8 +164,11 @@ HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", "offline:
+     uint32_t *p[5] = {a, b, c, d, e}; for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0; return RES_FAIL;
+ }
+ // SDK 10's functions of the same name take socket::InAddr / in_addr, exactly the other way round from the generation above and in hle_net.c (Super Mario 3D World + Bowser's Fury)
+-HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", "offline: no IP configuration (SDK 10 overload)", Result, h_nifm_IpCfg10, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
+-    uint32_t *p[5] = {a, b, c, d, e}; for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0; return RES_FAIL;
++HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", "offline: no IP configuration; DM_NEXTENDO=1: the console's address, mask, gateway and DNS (Super Mario Party Jamboree asks this right after the NAT probe)", Result, h_nifm_IpCfg10, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
++    dm_nd_trace_result("nifm::22GetCurrentIpConfigInfo", -1);
++    int up = dm_nifm_ip_config(a, b, c, d, e);
++    dm_nd_trace_result(up ? "nifm::GetCurrentIpConfigInfo(192.168.1.2/24 gw 192.168.1.1 dns 1.1.1.1)" : "nifm::GetCurrentIpConfigInfo(fail)", up ? RES_OK : RES_FAIL);
++    return up ? RES_OK : RES_FAIL;
+ }
+ HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", "offline: no IP (SDK 10 overload)", Result, h_nifm_GetIp10, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
+ // SDK 21 (Star Fox): the IPv4 and IPv6 configurations at once, with their counts
+diff --git a/dm/host/tests/t_nifm_nextendo.c b/dm/host/tests/t_nifm_nextendo.c
+index 78308e6..942aaf5 100644
+--- a/dm/host/tests/t_nifm_nextendo.c
++++ b/dm/host/tests/t_nifm_nextendo.c
+@@ -25,12 +25,17 @@ int dm_detclock_enabled(void) { return 0; }
+ 
+ int main(void) {
+     uint32_t ip = 0xFFFFFFFFu;
++    uint32_t mask = 0xFFFFFFFFu, gw = 0xFFFFFFFFu, d1 = 0xFFFFFFFFu, d2 = 0xFFFFFFFFu;
+ 
+     // ---- offline: byte for byte what the cut feature did before
+     unsetenv("DM_NEXTENDO");
+     assert(h_nifm_Available() == 0);
+     assert(h_nifm_GetIp(&ip) == RES_FAIL);
+     assert(ip == 0);
++    // the whole configuration: zeros and a no, exactly the cut service's answer
++    assert(dm_nifm_ip_config(&ip, &mask, &gw, &d1, &d2) == 0);
++    assert(ip == 0 && mask == 0 && gw == 0 && d1 == 0 && d2 == 0);
++    assert(dm_nifm_ip_config(NULL, NULL, NULL, NULL, NULL) == 0);   // a title may pass a subset
+     h_nifm_Submit();                       // on hold for exactly one query, then settled
+     assert(h_nifm_OnHold() == 1);
+     assert(h_nifm_OnHold() == 0);
+@@ -48,9 +53,29 @@ int main(void) {
+     printf("nextendo: available, settles at once, IP %u.%u.%u.%u\n",
+            ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+ 
++    // A console that just said the network is up answers the configuration too (Jamboree asks right
++    // after the NAT probe; Ryujinx returns the interface, Citron always pushes ResultSuccess).
++    ip = mask = gw = d1 = d2 = 0;
++    assert(dm_nifm_ip_config(&ip, &mask, &gw, &d1, &d2) == 1);
++    const uint8_t *want[5] = {(const uint8_t[]){192, 168, 1, 2}, (const uint8_t[]){255, 255, 255, 0},
++                              (const uint8_t[]){192, 168, 1, 1}, (const uint8_t[]){1, 1, 1, 1},
++                              (const uint8_t[]){1, 0, 0, 1}};
++    uint32_t *got[5] = {&ip, &mask, &gw, &d1, &d2};
++    for (int i = 0; i < 5; i++) assert(memcmp(got[i], want[i], 4) == 0);   // network order, byte for byte
++    assert(memcmp(&ip, &(uint32_t){0}, 4) != 0);                          // and the address matches GetIp's
++    printf("nextendo: ip %u.%u.%u.%u mask %u.%u.%u.%u gw %u.%u.%u.%u dns %u.%u.%u.%u / %u.%u.%u.%u\n",
++           ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
++           mask >> 24, (mask >> 16) & 255, (mask >> 8) & 255, mask & 255,
++           gw >> 24, (gw >> 16) & 255, (gw >> 8) & 255, gw & 255,
++           d1 >> 24, (d1 >> 16) & 255, (d1 >> 8) & 255, d1 & 255,
++           d2 >> 24, (d2 >> 16) & 255, (d2 >> 8) & 255, d2 & 255);
++
+     // ---- and off again: the switch is read on every call, so the cut answers come back
+     unsetenv("DM_NEXTENDO");
+     assert(h_nifm_Available() == 0);
++    ip = mask = gw = d1 = d2 = 0xFFFFFFFFu;
++    assert(dm_nifm_ip_config(&ip, &mask, &gw, &d1, &d2) == 0);
++    assert(ip == 0 && mask == 0 && gw == 0 && d1 == 0 && d2 == 0);
+     printf("ok\n");
+     return 0;
+ }
