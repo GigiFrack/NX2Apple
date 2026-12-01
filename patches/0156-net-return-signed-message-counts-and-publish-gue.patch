@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 14:26:33 +0000
+Subject: [PATCH] net: return signed message counts and publish guest errno
+
+Upstream-Status: fork-only
+Reason: Restore the guest libc ABI at the Nextendo socket takeover
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_net.c         | 46 ++++++++++++++++++++++++---------------
+ dm/host/tests/t_net_tcp.c | 11 +++++++++-
+ 2 files changed, 39 insertions(+), 18 deletions(-)
+
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index 7c9b1347..a602c0da 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -206,12 +206,28 @@ static int nd_hz_errno_in(int e) {
+     default: return e >= 88 && e <= 113 ? e - 50 : e;
+     }
+ }
+-// A C entry answers -1 and keeps the error for GetLastErrno. The C library above it is what turns that into
+-// errno, and two builds measured which answer works: sending -errno from here (the musl convention this
+-// looked like) leaves the NPLN client waiting to read after the server's handshake flight, never writing its
+-// own, with no error anywhere in the log; -1 has it send the ClientKeyExchange and reach the HTTP/2 preface.
+-// What stays from the measurement: GetLastErrno/GetLastError answer Horizon's numbering, not this host's.
++// Socket entry points return -1 rather than encoding the error in the result.
+ static int sk_guest(int r) { return r >= 0 ? r : -1; }
++// Only the C message calls below bypass the libc path known to be consumed directly by gRPC.
++// Resolve the guest accessor, never Darwin's errno or a hard-coded SDK TLS offset.
++// The standalone socket tests do not all link the loader.
++#ifdef __APPLE__
++extern void *guest_sym(const char *) __attribute__((weak_import));
++#else
++extern void *guest_sym(const char *) __attribute__((weak));
++#endif
++static long sk_guest_msg(long r) {
++    if (r >= 0) return r;
++    if (dm_nd_enabled() && guest_sym) {
++        int e = nd_hz_errno(t_skerr);
++        int *(*errno_location)(void) = guest_sym("__errno_location");
++        if (errno_location) {
++            int *slot = errno_location();
++            if (slot) *slot = e;
++        }
++    }
++    return -1L;
++}
+ static int sk_guest_fail(int host_errno) { sk_error(host_errno); return -1; }
+ // A stream socket's close is traced, with what went each way: a client that gives up on a connection
+ // closes it, and in a log where the close is silent that reads exactly like a connection the server
+@@ -1415,9 +1431,7 @@ HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host,
+     return e;
+ }
+ // C interface
+-// The C spelling of the four a connection is prepared with: a title on this ABI calls these, not the C++ ones,
+-// and the answer an entry gives is the only way to see which of them it stopped on. Their failures are -errno,
+-// not -1: see sk_guest above.
++// The C spellings of the socket setup calls. Failures return -1.
+ SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) {
+     int r = dm_sk_socket(a, b, c);
+     { char t[96]; snprintf(t, sizeof t, "socket::Socket(family %d type %d protocol %d)", a, b, c); dm_nd_trace_result(t, r); }
+@@ -1470,18 +1484,16 @@ SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) {
+     }
+     return sk_guest(r);
+ }
+-// The vectored calls are how the NPLN client's gRPC writes and reads: it hands one MsgHdr, not a buffer.
+-// They were the offline cut (a flat -1), so the client's first frame went nowhere and the server, which
+-// answers a plaintext HTTP/2 preface at once, was never heard from.
+-SKF("nnsocketSendMsg", h_nsk_SendMsg, int s, const void *m, int f) {
++// gRPC tests bit 63 of the result, then reads guest libc errno, not nnsocketGetLastErrno.
++HLE_FORCE("nnsocketSendMsg", "C message send: signed byte count and guest libc errno", long, h_nsk_SendMsg, int s, const void *m, int f) {
+     long r = dm_nd_sendmsg(s, m, f);
+-    if (r == ND_NOT) return sk_guest_fail(SK_ENETDOWN);
+-    return sk_guest((int)r);
++    if (r == ND_NOT) r = sk_error(SK_ENETDOWN);
++    return sk_guest_msg(r);
+ }
+-SKF("nnsocketRecvMsg", h_nsk_RecvMsg, int s, void *m, int f) {
++HLE_FORCE("nnsocketRecvMsg", "C message receive: signed byte count and guest libc errno", long, h_nsk_RecvMsg, int s, void *m, int f) {
+     long r = dm_nd_recvmsg(s, m, f);
+-    if (r == ND_NOT) return sk_guest_fail(SK_ENETDOWN);
+-    return sk_guest((int)r);
++    if (r == ND_NOT) r = sk_error(SK_ENETDOWN);
++    return sk_guest_msg(r);
+ }
+ SKF("nnsocketResolverGetOption", h_nsk_ResGet, void *o, int k) { (void)o; (void)k; return sk_guest_fail(SK_ENETDOWN); }
+ SKF("nnsocketResolverSetOption", h_nsk_ResSet, const void *o) { (void)o; return sk_guest_fail(SK_ENETDOWN); }
+diff --git a/dm/host/tests/t_net_tcp.c b/dm/host/tests/t_net_tcp.c
+index 765355ca..383f0d63 100644
+--- a/dm/host/tests/t_net_tcp.c
++++ b/dm/host/tests/t_net_tcp.c
+@@ -16,6 +16,11 @@
+ #include <unistd.h>
+ 
+ __thread _Atomic int dm_host_work;
++static __thread int guest_errno_word;
++static int *test_guest_errno(void) { return &guest_errno_word; }
++void *guest_sym(const char *name) {
++    return strcmp(name, "__errno_location") == 0 ? (void *)test_guest_errno : NULL;
++}
+ 
+ // The host hooks hle_net.c expects from the host it is linked into (t_net_loopback's set, portable
+ // here so the test also builds off Darwin).
+@@ -293,9 +298,13 @@ int main(void) {
+         nd_msghdr qmh = {0};
+         qmh.iov = qiov; qmh.iov_len = 1;
+         uint64_t q0 = guest_ns();
+-        long qr = dm_nd_recvmsg(qfd, &qmh, 0);
++        guest_errno_word = 73;
++        long qr = h_nsk_RecvMsg(qfd, &qmh, 0);
+         uint64_t qms = (guest_ns() - q0) / 1000000ull;
+         if (qr != -1 || dm_sk_errno() != SK_EAGAIN) fail("a read into a quiet socket answers nothing yet");
++        if (guest_errno_word != 11) fail("the C receive publishes EAGAIN through the guest libc errno accessor");
++        if (sizeof(h_nsk_RecvMsg(qfd, &qmh, 0)) != 8 || sizeof(h_nsk_SendMsg(qfd, &qmh, 0)) != 8)
++            fail("the C message calls return a full 64-bit signed result");
+         if (qms > 1000) fail("the default read budget is the short one");
+         dm_sk_close(qfd);
+         pthread_join(th5, NULL);
