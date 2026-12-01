@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Tue, 1 Dec 2026 19:00:27 +0000
+Subject: [PATCH] friends: answer the play-history key instead of refusing it
+
+Jamboree reached nn::diag abort(0x2A2) from nro101 immediately after
+friends::GetPlayHistoryRegistrationKey, and 0x2A2 is this host's RES_FAIL:
+the refusal was what it aborted on. A console answers a 0x40-byte key and
+success (Ryujinx: Success, an all-zero key for the NSA variant), and
+AddPlayHistory succeeds as a submitted report.
+
+Upstream-Status: fork-only
+Reason: Answer the play-history key and AddPlayHistory with success, as a console does: the refusal was what Jamboree aborted on
+Issue: https://github.com/GigiFrack/NX2Apple (fork)
+
+---
+ dm/host/hle_friends.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/dm/host/hle_friends.c b/dm/host/hle_friends.c
+index 7f41e6c..974e8d9 100644
+--- a/dm/host/hle_friends.c
++++ b/dm/host/hle_friends.c
+@@ -26,10 +26,16 @@ HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileERKNS
+           Result, h_fr_GetProfileList, void *ctx, void *out, const void *uid, const void *ids, int n) { (void)ctx; (void)out; (void)uid; (void)ids; (void)n; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", "friend info update fails (cut)",
+           Result, h_fr_UpdateFriendInfo, void *f, const void *uid, const void *ids, int n) { (void)f; (void)uid; (void)ids; (void)n; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is not registered (cut)",
+-          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key unavailable (cut)",
+-          Result, h_fr_GetPHKey, void *k, const void *uid, int local) { (void)k; (void)uid; (void)local; return RES_FAIL; }
++// Play history: a write the service acknowledges, so the answer is success, not a failure. Ryujinx answers
++// Result.Success with a 0x40-byte key (the WithNetworkServiceAccountId variant with an all-zero one) and
++// Success from AddPlayHistory. Jamboree reached nn::diag abort(0x2A2) from nro101 right after asking for
++// this key: 0x2A2 is our RES_FAIL, so the refusal was what it aborted on. The key only travels to the
++// friend service, which the host does not implement, so zeros are enough to be truthful.
++HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key: a zeroed 0x40-byte key and success, as a console answers", Result, h_fr_GetPHKey, void *k, const void *uid, int local) {
++    (void)uid; (void)local; if (k) memset(k, 0, 0x40); return RES_OK;
++}
++HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is registered: nothing is sent and it succeeds, a submitted report the game must not retry", 
++          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_OK; }
+ // Notification queue
+ HLE_FORCE("_ZN2nn7friends17NotificationQueueC1Ev", "notification queue creates no session (cut)", void, h_fr_NqCtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn7friends17NotificationQueueD1Ev", "notification queue has no session to close (cut)", void, h_fr_NqDtor, void *self) { (void)self; }
